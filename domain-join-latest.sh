@@ -43,7 +43,7 @@
 #   - Ubuntu 22.04 or newer
 #
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.2.1"
 RUNNING_SCRIPT_VERSION="$SCRIPT_VERSION"
 APT_BACKGROUND_GUARD_ACTIVE=0
 APT_BACKGROUND_STOPPED_UNITS=""
@@ -2270,7 +2270,7 @@ configure_chrony() {
     for server in "${servers[@]}"; do
         [[ "$server" =~ ^[a-zA-Z0-9][a-zA-Z0-9.:-]*$ ]] || { print_error "Invalid NTP source: $server"; return 1; }
     done
-    backup="$(mktemp -d /var/tmp/dr-chrony-backup.XXXXXXXX)" || return 1
+    backup="$(new_backup_dir chrony)" || return 1
     chmod 700 "$backup"
     cp -a "$conf" "$backup/chrony.conf" || return 1
     tmp="$(mktemp "${conf}.dr.XXXXXXXX")" || return 1
@@ -2293,9 +2293,10 @@ configure_chrony() {
     fi
     if ! chronyd -p -f "$tmp" >/dev/null 2>&1 ||
        ! install -o root -g root -m "$(stat -c %a "$conf")" "$tmp" "$conf" ||
-       ! systemctl restart chrony; then
+       ! systemctl daemon-reload || ! systemctl restart chrony || ! sync_time; then
         cp -a "$backup/chrony.conf" "$conf"
         if [ -f "$backup/ubuntu-ntp-pools.sources" ]; then cp -a "$backup/ubuntu-ntp-pools.sources" "$default_sources"; fi
+        systemctl daemon-reload || true
         systemctl restart chrony || true
         rm -f "$tmp"
         print_error "Chrony configuration failed; restored backup $backup"
@@ -3748,74 +3749,89 @@ EOF
 
 
 install_fixed_kit_mount_helper() {
-    cat > /usr/local/bin/mount-kit-tools << EOF
-#!/bin/bash
-set -e
+    [[ "$TOOLS_SERVER" =~ ^dr-[a-z0-9]+-tools$ ]] || { print_error "Invalid Tools server"; return 1; }
+    local staged
+    staged="$(mktemp /usr/local/bin/.mount-kit-tools.XXXXXXXX)" || return 1
+    {
+        printf '#!/bin/bash\nTOOLS_SERVER="%s"\n' "$TOOLS_SERVER"
+        cat <<'MOUNT_HELPER'
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+MOUNT_POINT=/mnt/x
+SHARE="//$TOOLS_SERVER/Tools"
+die() { echo "$*" >&2; exit 1; }
 
-TOOLS_SERVER="${TOOLS_SERVER}"
-MOUNT_POINT="/mnt/x"
-SHARE="//\${TOOLS_SERVER}/Tools"
-
-# Used by the installer and desktop wrapper to prove sudo can execute this
-# helper without prompting. It must run before any mount side effects.
-if [ "\${1:-}" = "--sudo-self-test" ]; then
-    exit 0
+if [ "$#" -eq 1 ] && [ "$1" = --sudo-self-test ]; then exit 0; fi
+if [ "$#" -eq 0 ]; then
+    requested=""
+elif [ "$#" -eq 2 ] && [ "$1" = --cache ]; then
+    requested="$2"
+else
+    die "Usage: mount-kit-tools [--cache FILE:/tmp/krb5cc_UID_suffix]"
 fi
 
-# If a domain user runs this directly, re-exec through the tightly scoped
-# passwordless sudoers rule installed by the domain-join script. This avoids
-# requiring the user to type sudo while still keeping root limited to this one
-# helper.
-if [ "\$(id -u)" -ne 0 ]; then
-    if ! sudo -n /usr/local/bin/mount-kit-tools --sudo-self-test >/dev/null 2>&1; then
-        CURRENT_USER="\$(id -un)"
-        echo "This domain account does not have permission to mount the Tool Server." >&2
-        echo "" >&2
-        echo "Run the following commands:" >&2
-        echo "  su - drone" >&2
-        echo "  sudo dr-workstation add-user \$CURRENT_USER" >&2
-        echo "  exit" >&2
-        echo "" >&2
-        echo "Then log out of the desktop and log back in." >&2
-        exit 1
+# Pass only the cache identifier across sudo, never the whole environment.
+if [ "$(id -u)" -ne 0 ]; then
+    requested="${requested:-${KRB5CCNAME:-}}"
+    if [ -n "$requested" ]; then
+        exec sudo -n /usr/local/bin/mount-kit-tools --cache "$requested"
     fi
     exec sudo -n /usr/local/bin/mount-kit-tools
 fi
 
-# Determine the logged-in domain user whose Kerberos ticket should be used.
-# sudo sets SUDO_UID; pkexec sets PKEXEC_UID. Fall back to the current UID for
-# direct execution.
-if [ -n "\${SUDO_UID:-}" ]; then
-    CRUID="\$SUDO_UID"
-elif [ -n "\${PKEXEC_UID:-}" ]; then
-    CRUID="\$PKEXEC_UID"
-else
-    CRUID="\$(id -u)"
-fi
+CRUID="${SUDO_UID:-${PKEXEC_UID:-}}"
+[[ "$CRUID" =~ ^[1-9][0-9]*$ ]] || die "A non-root invoking user is required."
+CACHE_USER="$(getent passwd "$CRUID" | cut -d: -f1)"
+[ -n "$CACHE_USER" ] || die "Cannot resolve invoking UID $CRUID."
+[ "$(id -u "$CACHE_USER")" = "$CRUID" ] || die "Invoking identity mismatch."
 
-mkdir -p "\$MOUNT_POINT"
-
-if mountpoint -q "\$MOUNT_POINT"; then
+# Do not disturb an existing mount or silently accept an unrelated source.
+if mountpoint -q "$MOUNT_POINT"; then
+    [ "$(findmnt -n -o SOURCE --mountpoint "$MOUNT_POINT")" = "$SHARE" ] ||
+        die "An unexpected share is already mounted at $MOUNT_POINT."
+    echo "$SHARE is already mounted; existing mount left unchanged."
     exit 0
 fi
 
-if ! command -v klist >/dev/null 2>&1; then
-    echo "klist not found. Kerberos tools are not installed." >&2
-    exit 1
+valid_cache() {
+    local name="$1" file
+    [[ "$name" =~ ^FILE:/tmp/krb5cc_($CRUID)(_[A-Za-z0-9]+)?$ ]] || return 1
+    file="${name#FILE:}"
+    [ ! -L "$file" ] && [ -f "$file" ] || return 1
+    [ "$(stat -c %u -- "$file")" = "$CRUID" ] || return 1
+    [ "$(stat -c %a -- "$file")" = 600 ] || return 1
+    # Parse the credential cache only under the engineer's UID.
+    runuser -u "$CACHE_USER" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$name" /usr/bin/klist -s
+}
+
+if [ -n "$requested" ]; then
+    valid_cache "$requested" || die "Session Kerberos cache is invalid, expired, or unsupported for UID $CRUID. Reauthenticate and retry."
+    selected="$requested"
+else
+    # Direct sudo callers have no session environment. Fail closed on ambiguity.
+    shopt -s nullglob
+    candidates=()
+    for file in /tmp/krb5cc_"$CRUID" /tmp/krb5cc_"$CRUID"_*; do
+        if valid_cache "FILE:$file"; then candidates+=("FILE:$file"); fi
+    done
+    [ "${#candidates[@]}" -eq 1 ] || die "No unique valid Kerberos FILE cache for UID $CRUID; run mount-kit-tools from the engineer's authenticated session."
+    selected="${candidates[0]}"
 fi
 
-# Check as the invoking identity, not root. Preserve the established FILE
-# convention and also check the user's configured default cache.
-CACHE_USER="\$(getent passwd "\$CRUID" | cut -d: -f1)"
-[ -n "\$CACHE_USER" ] && [ "\$CRUID" != 0 ] || { echo "A domain user session is required." >&2; exit 1; }
-if ! runuser -u "\$CACHE_USER" -- env KRB5CCNAME="FILE:/tmp/krb5cc_\$CRUID" klist -s 2>/dev/null && ! runuser -u "\$CACHE_USER" -- env -u KRB5CCNAME klist -s 2>/dev/null; then
-    echo "No valid Kerberos ticket found for UID \$CRUID. Log in as a domain user or run kinit first." >&2
-    exit 1
+mkdir -p "$MOUNT_POINT"
+echo "Mounting $SHARE using Kerberos credentials for UID $CRUID."
+# Match the successful pilot mount; cifs.upcall discovers this cache.
+if ! env KRB5CCNAME="$selected" mount -t cifs "$SHARE" "$MOUNT_POINT" -o "sec=krb5,cruid=$CRUID,vers=3.0"; then
+    die "CIFS mount failed with a validated user cache; inspect kernel CIFS messages and request-key configuration."
 fi
-
-mount -t cifs "\$SHARE" "\$MOUNT_POINT" -o sec=krb5,cruid=\$CRUID,vers=3.0
-EOF
-    chmod +x /usr/local/bin/mount-kit-tools
+MOUNT_HELPER
+    } > "$staged" || { rm -f "$staged"; return 1; }
+    if ! bash -n "$staged" || ! chown root:root "$staged" || ! chmod 755 "$staged" ||
+       ! mv -f "$staged" /usr/local/bin/mount-kit-tools; then
+        rm -f "$staged"
+        return 1
+    fi
 }
 
 configure_autofs_cifs() {
@@ -4497,6 +4513,8 @@ parse_args() {
                 echo "  If no office code has been saved, you will be prompted for it."
                 echo "  --dns-test          Apply DNS/search settings and test realm discovery only."
                 echo "  --full-reconfigure  Engineering override for a completed workstation."
+                echo "  --repair-mount      Refresh only the Tools mount helper."
+                echo "  --repair-permissions Refresh managed sudoers and workstation manager."
                 exit 0
                 ;;
             -*)
@@ -4576,6 +4594,35 @@ parse_args() {
     echo 'For user tickets, run klist -A -f from the engineer session.'
 }
 
+repair_workstation_helpers() {
+    local mode="$1" backup path
+    state_is_postjoin_complete || { print_error 'Repair requires completed provisioning state'; return 1; }
+    load_config || return 1
+    [[ "${OFFICE_CODE:-}" =~ ^[A-Za-z0-9]+$ ]] || { print_error 'Missing or invalid saved office code'; return 1; }
+    TOOLS_SERVER="dr-${OFFICE_CODE,,}-tools"
+    [ "${OFFICE_CODE^^}" != PL ] || TOOLS_SERVER=dr-pl1-tools
+    backup="$(new_backup_dir helper)" || return 1
+    if [ "$mode" = mount ]; then
+        path=/usr/local/bin/mount-kit-tools
+        [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
+        install_fixed_kit_mount_helper || return 1
+    else
+        for path in /etc/sudoers.d/zz-dr_workstation_users /usr/local/sbin/dr-workstation; do
+            [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
+        done
+        install_dr_workstation_manager || return 1
+        visudo -c || return 1
+    fi
+    print_info "Targeted $mode repair applied. Backup: $backup"
+    print_info "No services restarted and no mounts changed."
+}
+
+new_backup_dir() {
+    local base="$STATE_DIR/backups"
+    install -d -o root -g root -m 700 "$base" || return 1
+    mktemp -d "$base/dr-$1.XXXXXXXX"
+}
+
 upgrade_workstation() {
     local mode="${1:-apply}" backup confirm
     [ "$mode" != dry-run ] || {
@@ -4593,7 +4640,7 @@ upgrade_workstation() {
     load_config || return 1
     TOOLS_SERVER="dr-${OFFICE_CODE,,}-tools"
     [ "${OFFICE_CODE^^}" != PL ] || TOOLS_SERVER=dr-pl1-tools
-    backup="$(mktemp -d /var/tmp/dr-workstation-upgrade.XXXXXXXX)" || return 1
+    backup="$(new_backup_dir workstation-upgrade)" || return 1
     chmod 700 "$backup"
     local path
     for path in /etc/chrony /etc/chrony.conf /etc/sssd/sssd.conf /etc/sudoers.d/zz-dr_workstation_users /usr/local/sbin/dr-workstation /usr/local/bin/mount-kit-tools; do
@@ -4601,7 +4648,6 @@ upgrade_workstation() {
     done
     print_info "Backup: $backup (retain for manual rollback)"
     configure_chrony || return 1
-    sync_time || return 1
     adcli testjoin -D "$DOMAIN" || return 1
     # Do not rewrite access_provider or the current realm login policy.
     local renewal=/etc/sssd/conf.d/90-dr-kerberos-renewal.conf
@@ -4631,6 +4677,8 @@ main() {
     load_state || true
     case "${1:-}" in
         --audit) [ "$#" -eq 1 ] || exit 2; audit_workstation; return ;;
+        --repair-mount) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers mount; return ;;
+        --repair-permissions) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers permissions; return ;;
         --upgrade)
             case "${2:-}" in
                 --dry-run) [ "$#" -eq 2 ] || exit 2; upgrade_workstation dry-run ;;
@@ -4721,8 +4769,7 @@ fi
     fi
 
     install_domain_packages
-    configure_chrony
-    sync_time || exit 1
+    configure_chrony || exit 1
     configure_no_reboot_policy
     verify_krb5_conf
     configure_fqdn
