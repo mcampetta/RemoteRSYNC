@@ -3954,91 +3954,7 @@ exit "$status"
 EOF
     chmod +x /usr/local/bin/mount-kit-tools-autostart
 
-    cat > /usr/local/bin/mount-kit-tools-desktop-runner << 'EOF'
-#!/bin/bash
-
-QUIET_SUCCESS=0
-case "${1:-}" in
-    --autostart|--autostart-quiet|--quiet-success) QUIET_SUCCESS=1 ;;
-esac
-
-echo "Mount DR Tools"
-echo "=============="
-echo ""
-
-if mountpoint -q /mnt/x; then
-    echo "/mnt/x is already mounted."
-    status=0
-else
-    /usr/local/bin/mount-kit-tools
-    status=$?
-fi
-
-echo ""
-if [ "$status" -eq 0 ]; then
-    echo "DR Tools mounted successfully at /mnt/x"
-    echo ""
-    ls -la /mnt/x 2>/dev/null || true
-    echo ""
-    if [ -x /usr/local/bin/dr-user-desktop-provision ]; then
-        echo "Repairing and trusting desktop launchers for this user..."
-        /usr/local/bin/dr-user-desktop-provision || true
-        echo "Desktop launcher repair completed."
-        echo ""
-    fi
-    if [ -x /usr/local/sbin/dr-post-mount-provision ]; then
-        echo "Running post-mount provisioning: KIT installer and company branding..."
-        if sudo -n /usr/local/sbin/dr-post-mount-provision; then
-            echo "Post-mount provisioning completed."
-            if [ -x /usr/local/bin/dr-user-desktop-provision ]; then
-                echo "Refreshing desktop launchers after post-mount provisioning..."
-                /usr/local/bin/dr-user-desktop-provision || true
-            fi
-        else
-            pm_status=$?
-            echo "Post-mount provisioning failed with exit code $pm_status."
-            echo "See /var/log/dr-post-mount-provision.log for details."
-            status=$pm_status
-        fi
-    fi
-else
-    echo "Mount failed with exit code $status"
-    echo ""
-    echo "Diagnostics:"
-    echo "  Current user: $(id -un)"
-    echo "  UID: $(id -u)"
-    echo ""
-    echo "  sudo execution check:"
-    sudo -n /usr/local/bin/mount-kit-tools --sudo-self-test 2>&1 || true
-    echo ""
-    echo "  sudo permission listing:"
-    sudo -n -l /usr/local/bin/mount-kit-tools 2>&1 || true
-    echo ""
-    echo "  Kerberos ticket:"
-    klist 2>&1 || true
-    echo ""
-    echo "Try from terminal:"
-    echo "  mount-kit-tools"
-    echo ""
-    if ! sudo -n /usr/local/bin/mount-kit-tools --sudo-self-test >/dev/null 2>&1; then
-        current_user="$(id -un)"
-        echo "If this account is not yet authorized, run:"
-        echo "  su - drone"
-        echo "  sudo dr-workstation add-user $current_user"
-        echo "  exit"
-        echo "Then log out and back in."
-    fi
-fi
-
-if [ "$status" -eq 0 ] && [ "$QUIET_SUCCESS" -eq 1 ]; then
-    exit 0
-fi
-
-echo ""
-read -r -p "Press Enter to close..."
-exit "$status"
-EOF
-    chmod +x /usr/local/bin/mount-kit-tools-desktop-runner
+    install_repaired_desktop_wrappers || return 1
 
     # Allow permitted domain users to run only the mount helper without a password.
     # This does NOT grant broad passwordless sudo. It only permits:
@@ -4594,6 +4510,74 @@ parse_args() {
     echo 'For user tickets, run klist -A -f from the engineer session.'
 }
 
+install_repaired_desktop_wrappers() {
+    local staged dest
+    staged="$(mktemp -d /usr/local/bin/.dr-desktop.XXXXXXXX)" || return 1
+    cat > "$staged/mount-kit-tools-desktop-runner" <<'DR_RUNNER'
+#!/bin/bash
+set -u
+quiet=0
+case "${1:-}" in
+    --autostart|--autostart-quiet|--quiet-success) quiet=1 ;;
+esac
+echo "Mount DR Tools"
+if /usr/local/bin/mount-kit-tools; then
+    if [ -r /mnt/x/DRTools ] && [ -x /mnt/x/DRTools ]; then
+        echo "DR Tools mounted successfully at /mnt/x"
+        status=0
+        if [ -x /usr/local/bin/dr-user-desktop-provision ]; then
+            /usr/local/bin/dr-user-desktop-provision || echo "Desktop shortcut repair incomplete; contact workstation administrator."
+        fi
+    else
+        echo "Tools mounted but DRTools is inaccessible." >&2
+        status=1
+    fi
+else
+    status=$?
+    echo "Mount failed with exit code $status" >&2
+    klist 2>&1 || true
+fi
+if [ "$status" -eq 0 ] && [ "$quiet" -eq 1 ]; then exit 0; fi
+if [ "$quiet" -eq 0 ] && [ -t 0 ]; then read -r -p "Press Enter to close..." _ || true; fi
+exit "$status"
+DR_RUNNER
+    cat > "$staged/launch-kit" <<'DR_LAUNCH'
+#!/bin/bash
+set -eu
+if ! sudo -n -l /usr/local/sbin/dr-launch-kit >/dev/null 2>&1; then
+    echo "KIT launch is not authorized for this account. Contact your workstation administrator." >&2
+    exit 1
+fi
+/usr/local/bin/mount-kit-tools
+exec sudo -n /usr/local/sbin/dr-launch-kit
+DR_LAUNCH
+    cat > "$staged/mount-kit-tools-autostart" <<'DR_AUTO'
+#!/bin/bash
+set -u
+umask 077
+log="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/dr-mount.XXXXXXXX")" || exit 1
+if /usr/local/bin/mount-kit-tools-desktop-runner --autostart-quiet >"$log" 2>&1; then
+    rm -f -- "$log"
+    exit 0
+fi
+if command -v x-terminal-emulator >/dev/null 2>&1; then
+    exec x-terminal-emulator -e bash -c 'cat -- "$1"; rm -f -- "$1"; read -r -p "Press Enter to close..." _' bash "$log"
+fi
+cat -- "$log" >&2
+rm -f -- "$log"
+exit 1
+DR_AUTO
+    for dest in mount-kit-tools-desktop-runner launch-kit mount-kit-tools-autostart; do
+        if ! bash -n "$staged/$dest" || ! chown root:root "$staged/$dest" || ! chmod 755 "$staged/$dest"; then
+            rm -rf -- "$staged"; return 1
+        fi
+    done
+    for dest in mount-kit-tools-desktop-runner launch-kit mount-kit-tools-autostart; do
+        mv -f -- "$staged/$dest" "/usr/local/bin/$dest" || { rm -rf -- "$staged"; return 1; }
+    done
+    rmdir "$staged"
+}
+
 repair_workstation_helpers() {
     local mode="$1" backup path
     state_is_postjoin_complete || { print_error 'Repair requires completed provisioning state'; return 1; }
@@ -4603,9 +4587,11 @@ repair_workstation_helpers() {
     [ "${OFFICE_CODE^^}" != PL ] || TOOLS_SERVER=dr-pl1-tools
     backup="$(new_backup_dir helper)" || return 1
     if [ "$mode" = mount ]; then
-        path=/usr/local/bin/mount-kit-tools
-        [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
+        for path in /usr/local/bin/mount-kit-tools /usr/local/bin/mount-kit-tools-desktop-runner /usr/local/bin/launch-kit /usr/local/bin/mount-kit-tools-autostart; do
+            [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
+        done
         install_fixed_kit_mount_helper || return 1
+        install_repaired_desktop_wrappers || return 1
     else
         for path in /etc/sudoers.d/zz-dr_workstation_users /usr/local/sbin/dr-workstation; do
             [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
@@ -4643,7 +4629,7 @@ upgrade_workstation() {
     backup="$(new_backup_dir workstation-upgrade)" || return 1
     chmod 700 "$backup"
     local path
-    for path in /etc/chrony /etc/chrony.conf /etc/sssd/sssd.conf /etc/sudoers.d/zz-dr_workstation_users /usr/local/sbin/dr-workstation /usr/local/bin/mount-kit-tools; do
+    for path in /etc/chrony /etc/chrony.conf /etc/sssd/sssd.conf /etc/sudoers.d/zz-dr_workstation_users /usr/local/sbin/dr-workstation /usr/local/bin/mount-kit-tools /usr/local/bin/mount-kit-tools-desktop-runner /usr/local/bin/launch-kit /usr/local/bin/mount-kit-tools-autostart; do
         [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
     done
     print_info "Backup: $backup (retain for manual rollback)"
@@ -4662,6 +4648,7 @@ upgrade_workstation() {
     fi
     install_dr_workstation_manager || return 1
     install_fixed_kit_mount_helper || return 1
+    install_repaired_desktop_wrappers || return 1
     audit_workstation
     print_info 'Targeted upgrade applied. Reauthenticate and test as an engineer.'
 }
