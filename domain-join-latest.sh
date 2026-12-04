@@ -3002,50 +3002,71 @@ EOF
 # ── Post-mount provisioning helper ───────────────────────────────────────────
 
 install_root_kit_launcher() {
-    local escaped_kit_launcher_path
-
-    # The desktop and shell entrypoints always target this local root-owned
-    # helper. Runtime build selection lives on the Tool Server so Development
-    # can publish newer Frozen/UA builds without reprovisioning workstations.
-    cat > /usr/local/sbin/dr-launch-kit << 'EOF'
-#!/bin/bash
-set -u
-
-LOG="/var/log/dr-launch-kit.log"
-KIT_LAUNCHER="__KIT_LAUNCHER_PATH__"
-
-if [ "$#" -eq 1 ] && [ "$1" = "--sudo-self-test" ]; then exit 0; fi
-[ "$#" -eq 0 ] || { echo "KIT launcher accepts no arguments." >&2; exit 1; }
-mountpoint -q /mnt/x || { echo "Tools is not mounted." >&2; exit 1; }
-
-{
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Launch requested by: ${SUDO_USER:-unknown}"
-    echo "KIT_LAUNCHER=$KIT_LAUNCHER"
-} >> "$LOG" 2>/dev/null || true
-
-if [ ! -f "$KIT_LAUNCHER" ]; then
-    echo "KIT launcher not found: $KIT_LAUNCHER" | tee -a "$LOG" >&2
-    echo "Verify Tool Server is mounted at /mnt/x, then try again." >&2
-    exit 1
-fi
-
-if [ ! -r "$KIT_LAUNCHER" ]; then
-    echo "KIT launcher is not readable: $KIT_LAUNCHER" | tee -a "$LOG" >&2
-    exit 1
-fi
-
-cd "$(dirname "$KIT_LAUNCHER")" || exit 1
-/bin/bash "$KIT_LAUNCHER"
-status=$?
-
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] KIT exited with status: $status" >> "$LOG" 2>/dev/null || true
-exit "$status"
-EOF
-
-    escaped_kit_launcher_path="$(printf '%s\n' "$KIT_LAUNCHER_PATH" | sed 's/[#&]/\&/g')"
-    sed -i "s#__KIT_LAUNCHER_PATH__#$escaped_kit_launcher_path#g" /usr/local/sbin/dr-launch-kit
-    chmod 755 /usr/local/sbin/dr-launch-kit
-    chown root:root /usr/local/sbin/dr-launch-kit
+    local staged
+    [[ "$KIT_LAUNCHER_PATH" == /mnt/x/DRTools/frozen/Imaging/KIT-Linux.sh || "$KIT_LAUNCHER_PATH" == /mnt/x/DRTools/Frozen/Imaging/KIT-Linux.sh ]] || { print_error "Unexpected KIT launcher path"; return 1; }
+    staged="$(mktemp /usr/local/sbin/.dr-launch-kit.XXXXXXXX)" || return 1
+    {
+        printf '#!/bin/bash\nKIT_LAUNCHER="%s"\n' "$KIT_LAUNCHER_PATH"
+        cat <<'DR_ROOT_KIT'
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+die() { echo "$*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "Root launcher requires sudo."
+if [ "$#" -eq 1 ] && [ "$1" = --sudo-self-test ]; then exit 0; fi
+[ "$#" -eq 2 ] && [ "$1" = --cache ] || die "Launch from the authenticated desktop."
+uid="${SUDO_UID:-}"
+[[ "$uid" =~ ^[1-9][0-9]*$ ]] || die "Missing invoking identity."
+engineer="$(getent passwd "$uid" | cut -d: -f1)"
+[ -n "$engineer" ] && [ "$(id -u "$engineer")" = "$uid" ] || die "Invalid invoking identity."
+cache="$2"
+[[ "$cache" =~ ^FILE:/tmp/krb5cc_($uid)(_[A-Za-z0-9]+)?$ ]] || die "Invalid session cache identifier."
+file="${cache#FILE:}"
+[[ "${DISPLAY:-}" =~ ^:[0-9]+(\.[0-9]+)?$ ]] || die "Local X11 display required."
+mountpoint -q /mnt/x || die "Tools not mounted."
+[[ "$(findmnt -n -o FSTYPE --mountpoint /mnt/x)" == cifs ]] || die "Unexpected Tools filesystem."
+install -d -o root -g root -m 700 /run/dr-kit
+exec 9>/run/dr-kit/launch.lock
+flock -n 9 || die "Another KIT launch is active."
+pgrep -ix "KIT|ORBIT" >/dev/null && die "Recovery application already active."
+# Open and validate the original credential under the engineer UID, before
+# crossing into a root-only private tmpfs. No host-side intermediate copy.
+# Python opens O_NOFOLLOW and verifies the opened descriptor, not a pathname.
+runuser -u "$engineer" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$cache" /usr/bin/klist -s || die "Invalid or expired session ticket."
+export SUDO_UID="$uid" SUDO_USER="$engineer" SUDO_GID="$(id -g "$engineer")"
+export KIT_LAUNCHER
+cd /
+runuser -u "$engineer" -- env -i PATH=/usr/bin:/bin /usr/bin/python3 -c '
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+s = os.fstat(fd)
+if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or stat.S_IMODE(s.st_mode) != 0o600 or not 0 < s.st_size <= 1048576:
+    raise SystemExit("Invalid credential file")
+with os.fdopen(fd, "rb") as f:
+    data = f.read(1048577)
+if not 0 < len(data) <= 1048576:
+    raise SystemExit("Invalid credential size")
+sys.stdout.buffer.write(data)
+' "$file" | unshare --mount --propagation unchanged /bin/bash -c '
+    set -euo pipefail
+    umask 077
+    mount --make-private /tmp
+    mount -t tmpfs -o mode=0700,nosuid,nodev,noexec tmpfs /tmp
+    cat > "/tmp/krb5cc_$SUDO_UID"
+    export KRB5CCNAME="FILE:/tmp/krb5cc_$SUDO_UID"
+    klist -s || exit 1
+    # X11 abstract sockets worked in the manual pilot; no host /tmp bind.
+    timeout 10s xhost >/dev/null
+    export KRB5CCNAME=FILE:/tmp/krb5cc_0
+    cd "$(dirname "$KIT_LAUNCHER")"
+    # Do not pass the credential stream to the legacy program as stdin.
+    exec /bin/bash "$KIT_LAUNCHER" </dev/null
+'
+DR_ROOT_KIT
+    } > "$staged" || { rm -f "$staged"; return 1; }
+    if ! bash -n "$staged" || ! chown root:root "$staged" || ! chmod 755 "$staged" || ! mv -f "$staged" /usr/local/sbin/dr-launch-kit; then
+        rm -f "$staged"; return 1
+    fi
 }
 
 install_post_mount_provision_helper() {
@@ -3053,7 +3074,7 @@ install_post_mount_provision_helper() {
 
     # Install/repair the canonical root launcher immediately. The launcher
     # delegates build selection to KIT_LAUNCHER_PATH on the Tool Server.
-    install_root_kit_launcher
+    install_root_kit_launcher || return 1
 
     cat > /usr/local/sbin/dr-post-mount-provision << EOF
 #!/bin/bash
@@ -4183,6 +4204,7 @@ parse_args() {
                 echo "  --repair-mount      Refresh only the Tools mount helper."
                 echo "  --repair-permissions Refresh managed sudoers and workstation manager."
                 echo "  --repair-desktop    Repair desktop launchers and provisioning policy."
+                echo "  --repair-kit        Repair mount and contained KIT launcher together."
                 exit 0
                 ;;
             -*)
@@ -4340,7 +4362,7 @@ if ! grep -Eiq '^[[:space:]]*SI:localuser:root[[:space:]]*$' <<<"$acl"; then
     added=1
 fi
 # Keep the lock and temporary authorization until the foreground KIT process exits.
-sudo -n /usr/local/sbin/dr-launch-kit
+sudo -n /usr/local/sbin/dr-launch-kit --cache "${KRB5CCNAME:-}"
 rc=$?
 cleanup
 [ "$rc" -eq 0 ] || fail "KIT launch failed (exit $rc). Contact your workstation administrator."
@@ -4374,7 +4396,7 @@ DR_AUTO
 }
 
 repair_desktop_workflow() {
-    local backup path confirm
+    local mode="${1:-desktop}" backup path confirm
     state_is_postjoin_complete || { print_error 'Repair requires completed provisioning state'; return 1; }
     load_config || return 1
     if pgrep -ix 'KIT|ORBIT' >/dev/null; then
@@ -4382,11 +4404,18 @@ repair_desktop_workflow() {
     fi
     read -r -p 'Confirm no recovery, imaging or firmware work is active; type IDLE: ' confirm
     [ "$confirm" = IDLE ] || return 1
-    backup="$(new_backup_dir desktop)" || return 1
+    backup="$(new_backup_dir "$mode")" || return 1
+    if [ "$mode" = kit ]; then
+        [[ "${OFFICE_CODE:-}" =~ ^[A-Za-z0-9]+$ ]] || return 1
+        TOOLS_SERVER="dr-${OFFICE_CODE,,}-tools"
+        [ "${OFFICE_CODE^^}" != PL ] || TOOLS_SERVER=dr-pl1-tools
+        [ ! -e /usr/local/bin/mount-kit-tools ] || cp -a --parents /usr/local/bin/mount-kit-tools "$backup/" || return 1
+    fi
     for path in /usr/local/bin/dr-user-desktop-provision /usr/local/bin/launch-kit /usr/local/bin/mount-kit-tools-desktop-runner /usr/local/bin/mount-kit-tools-autostart /usr/local/sbin/dr-launch-kit /usr/local/sbin/dr-post-mount-provision /usr/local/sbin/dr-workstation /etc/sudoers.d; do
         [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
     done
     print_info "Desktop repair backup: $backup"
+    if [ "$mode" = kit ]; then install_fixed_kit_mount_helper || return 1; fi
     install_post_mount_provision_helper || return 1
     install_repaired_desktop_wrappers || return 1
     install_dr_workstation_manager || return 1
@@ -4488,6 +4517,7 @@ main() {
         --repair-mount) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers mount; return ;;
         --repair-permissions) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers permissions; return ;;
         --repair-desktop) [ "$#" -eq 1 ] || exit 2; repair_desktop_workflow; return ;;
+        --repair-kit) [ "$#" -eq 1 ] || exit 2; repair_desktop_workflow kit; return ;;
         --upgrade)
             case "${2:-}" in
                 --dry-run) [ "$#" -eq 2 ] || exit 2; upgrade_workstation dry-run ;;
