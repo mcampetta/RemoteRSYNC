@@ -43,7 +43,7 @@
 #   - Ubuntu 22.04 or newer
 #
 
-SCRIPT_VERSION="1.2.2"
+SCRIPT_VERSION="1.2.3"
 RUNNING_SCRIPT_VERSION="$SCRIPT_VERSION"
 APT_BACKGROUND_GUARD_ACTIVE=0
 APT_BACKGROUND_STOPPED_UNITS=""
@@ -3361,7 +3361,7 @@ show_workspace_ready_once() {
     local marker="\$user_home/.local/share/ontrack/workspace-welcome-v\$WORKSPACE_VERSION"
     [ -f "\$marker" ] && return 0
     mkdir -p "\$(dirname "\$marker")"
-    command -v notify-send >/dev/null 2>&1 && notify-send "Ontrack Recovery Workstation Ready" "Tool Server connected. Workspace verified." >/dev/null 2>&1 || true
+    command -v notify-send >/dev/null 2>&1 && notify-send "Ontrack Recovery Workstation Ready" "Desktop shortcuts configured. Tools connectivity is checked separately." >/dev/null 2>&1 || true
     touch "\$marker" 2>/dev/null || true
 }
 
@@ -3521,14 +3521,6 @@ CACHE_USER="$(getent passwd "$CRUID" | cut -d: -f1)"
 [ -n "$CACHE_USER" ] || die "Cannot resolve invoking UID $CRUID."
 [ "$(id -u "$CACHE_USER")" = "$CRUID" ] || die "Invoking identity mismatch."
 
-# Do not disturb an existing mount or silently accept an unrelated source.
-if mountpoint -q "$MOUNT_POINT"; then
-    [ "$(findmnt -n -o SOURCE --mountpoint "$MOUNT_POINT")" = "$SHARE" ] ||
-        die "An unexpected share is already mounted at $MOUNT_POINT."
-    echo "$SHARE is already mounted; existing mount left unchanged."
-    exit 0
-fi
-
 valid_cache() {
     local name="$1" file
     [[ "$name" =~ ^FILE:/tmp/krb5cc_($CRUID)(_[A-Za-z0-9]+)?$ ]] || return 1
@@ -3554,12 +3546,36 @@ else
     selected="${candidates[0]}"
 fi
 
+# Serialize mount decisions, never automatically unmount an existing share.
+install -d -o root -g root -m 700 /run/dr-tools || die "Cannot create mount lock directory."
+exec 9>/run/dr-tools/mount.lock
+flock -w 15 9 || die "Another Tools mount operation is busy."
+probe_access() {
+    timeout -k 5s 15s runuser -u "$CACHE_USER" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$selected" /usr/bin/test -r "$MOUNT_POINT/DRTools" &&
+    timeout -k 5s 15s runuser -u "$CACHE_USER" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$selected" /usr/bin/test -x "$MOUNT_POINT/DRTools" &&
+    timeout -k 5s 15s runuser -u "$CACHE_USER" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$selected" /usr/bin/head -c 1 "$MOUNT_POINT/DRTools/Frozen/Imaging/KIT-Linux.sh" >/dev/null
+}
+if mountpoint -q "$MOUNT_POINT"; then
+    [ "$(findmnt -n -o SOURCE --mountpoint "$MOUNT_POINT")" = "$SHARE" ] &&
+    [ "$(findmnt -n -o FSTYPE --mountpoint "$MOUNT_POINT")" = cifs ] ||
+        die "Unexpected mount at $MOUNT_POINT; contact administrator."
+    options="$(findmnt -n -o OPTIONS --mountpoint "$MOUNT_POINT")"
+    case ",$options," in
+        *,multiuser,*) ;;
+        *,cruid=$CRUID,*) echo "Legacy single-user mount retained; administrator migration required for cross-user access." >&2 ;;
+        *) die "Legacy Tools mount belongs to a different credential UID. Contact administrator for an idle-window migration." ;;
+    esac
+    probe_access || die "Existing Tools mount inaccessible to UID $CRUID. Reauthenticate or contact administrator; mount unchanged."
+    echo "Tools access verified for UID $CRUID."
+    exit 0
+fi
 mkdir -p "$MOUNT_POINT"
-echo "Mounting $SHARE using Kerberos credentials for UID $CRUID."
+echo "Mounting $SHARE using multiuser Kerberos credentials for UID $CRUID."
 # Match the successful pilot mount; cifs.upcall discovers this cache.
-if ! env KRB5CCNAME="$selected" mount -t cifs "$SHARE" "$MOUNT_POINT" -o "sec=krb5,cruid=$CRUID,vers=3.0"; then
+if ! env KRB5CCNAME="$selected" mount -t cifs "$SHARE" "$MOUNT_POINT" -o "sec=krb5,cruid=$CRUID,vers=3.0,multiuser"; then
     die "CIFS mount failed with a validated user cache; inspect kernel CIFS messages and request-key configuration."
 fi
+probe_access || die "Tools mounted but inaccessible to UID $CRUID; mount left unchanged."
 MOUNT_HELPER
     } > "$staged" || { rm -f "$staged"; return 1; }
     if ! bash -n "$staged" || ! chown root:root "$staged" || ! chmod 755 "$staged" ||
@@ -4256,22 +4272,22 @@ quiet=0
 case "${1:-}" in
     --autostart|--autostart-quiet|--quiet-success) quiet=1 ;;
 esac
+echo "Repair desktop shortcuts"
+provision_status=0
+if [ -x /usr/local/bin/dr-user-desktop-provision ]; then
+    timeout -k 5s 30s /usr/local/bin/dr-user-desktop-provision || provision_status=$?
+fi
 echo "Mount DR Tools"
 if /usr/local/bin/mount-kit-tools; then
-    if [ -r /mnt/x/DRTools ] && [ -x /mnt/x/DRTools ]; then
-        echo "DR Tools mounted successfully at /mnt/x"
-        status=0
-        if [ -x /usr/local/bin/dr-user-desktop-provision ]; then
-            /usr/local/bin/dr-user-desktop-provision || echo "Desktop shortcut repair incomplete; contact workstation administrator."
-        fi
-    else
-        echo "Tools mounted but DRTools is inaccessible." >&2
-        status=1
-    fi
+    echo "DR Tools access verified at /mnt/x"
+    status=$provision_status
 else
     status=$?
     echo "Mount failed with exit code $status" >&2
     klist 2>&1 || true
+fi
+if [ "$provision_status" -ne 0 ]; then
+    echo "Desktop shortcut repair incomplete (exit $provision_status)." >&2
 fi
 if [ "$status" -eq 0 ] && [ "$quiet" -eq 1 ]; then exit 0; fi
 if [ "$quiet" -eq 0 ] && [ -t 0 ]; then read -r -p "Press Enter to close..." _ || true; fi
