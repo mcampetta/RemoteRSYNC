@@ -2735,9 +2735,17 @@ install_dr_workstation_manager() {
 %$DR_WORKSTATION_USERS_GROUP ALL=(root) NOPASSWD: /usr/local/bin/mount-kit-tools
 %$DR_WORKSTATION_USERS_GROUP ALL=(root) NOPASSWD: /usr/local/sbin/dr-launch-kit
 EOF
-    # Network ACL approval alone is insufficient: current KIT.sh copies a
-    # user-controlled credential cache as root. Do not expand root access.
-    print_warning "Worldwide KIT launch deferred until KIT credential handling is hardened."
+    # Install the contained entry point before granting the additional group.
+    # Site administrators must confirm trusted distribution ACLs before opting in.
+    if [ -f "$STATE_DIR/WW_KIT_AUTHORIZED" ]; then
+        if ! getent -s sss group 'ww cr users' >/dev/null || ! install_root_kit_launcher; then
+            rm -f "$staged"; return 1
+        fi
+        printf '%s\n' '%ww\ cr\ users ALL=(root) NOPASSWD: /usr/local/sbin/dr-launch-kit' >> "$staged"
+        print_info "Worldwide cleanroom KIT authorization enabled."
+    else
+        print_info "Worldwide KIT authorization requires administrator activation."
+    fi
     chmod 440 "$staged"
     chown root:root "$staged"
     if ! visudo -cf "$staged"; then
@@ -4204,7 +4212,8 @@ parse_args() {
                 echo "  --repair-mount      Refresh only the Tools mount helper."
                 echo "  --repair-permissions Refresh managed sudoers and workstation manager."
                 echo "  --repair-desktop    Repair desktop launchers and provisioning policy."
-                echo "  --repair-kit        Repair mount and contained KIT launcher together."
+                echo "  --repair-kit [--enable-worldwide]  Repair KIT; optionally authorize worldwide group."
+                echo "  --disable-worldwide-kit  Remove worldwide KIT grant."
                 exit 0
                 ;;
             -*)
@@ -4424,7 +4433,7 @@ repair_desktop_workflow() {
     done
     visudo -c || return 1
     print_info 'Desktop repair complete. Run dr-user-desktop-provision from the engineer session.'
-    print_info 'Existing KIT launch grants retained; worldwide root access not expanded.'
+    print_info 'Existing individual KIT launch grants retained.'
 }
 
 repair_workstation_helpers() {
@@ -4517,7 +4526,30 @@ main() {
         --repair-mount) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers mount; return ;;
         --repair-permissions) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers permissions; return ;;
         --repair-desktop) [ "$#" -eq 1 ] || exit 2; repair_desktop_workflow; return ;;
-        --repair-kit) [ "$#" -eq 1 ] || exit 2; repair_desktop_workflow kit; return ;;
+        --repair-kit)
+            case "${2:-}" in
+                "") [ "$#" -eq 1 ] || exit 2; repair_desktop_workflow kit ;;
+                --enable-worldwide)
+                    [ "$#" -eq 2 ] || exit 2
+                    repair_desktop_workflow kit || return 1
+                    read -r -p 'Confirm site KIT distribution and dependencies are trusted and protected from unauthorized writes; type ENABLE: ' confirm_ww
+                    [ "$confirm_ww" = ENABLE ] || return 1
+                    getent -s sss group 'ww cr users' >/dev/null || return 1
+                    install -d -o root -g root -m 700 "$STATE_DIR" || return 1
+                    touch "$STATE_DIR/WW_KIT_AUTHORIZED" || return 1
+                    if ! install_dr_workstation_manager; then
+                        rm -f "$STATE_DIR/WW_KIT_AUTHORIZED"
+                        install_dr_workstation_manager || true
+                        return 1
+                    fi
+                    ;;
+                *) return 2 ;;
+            esac
+            return ;;
+        --disable-worldwide-kit)
+            [ "$#" -eq 1 ] || exit 2
+            rm -f "$STATE_DIR/WW_KIT_AUTHORIZED" || return 1
+            install_dr_workstation_manager; return ;;
         --upgrade)
             case "${2:-}" in
                 --dry-run) [ "$#" -eq 2 ] || exit 2; upgrade_workstation dry-run ;;
