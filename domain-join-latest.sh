@@ -43,7 +43,7 @@
 #   - Ubuntu 22.04 or newer
 #
 
-SCRIPT_VERSION="1.2.3"
+SCRIPT_VERSION="1.2.4"
 RUNNING_SCRIPT_VERSION="$SCRIPT_VERSION"
 APT_BACKGROUND_GUARD_ACTIVE=0
 APT_BACKGROUND_STOPPED_UNITS=""
@@ -2713,6 +2713,29 @@ ensure_directory_path() {
 # has already been provisioned. This avoids hand-editing /etc/sudoers.d and
 # gives future releases one managed place to evolve workstation authorization.
 
+# Central site trust policy. Add office codes here after distribution ACL approval.
+# This is independent of the AD group: worldwide engineers may use any approved site.
+worldwide_kit_site_approved() {
+    case "${OFFICE_CODE^^}" in
+        DE1) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+activate_worldwide_kit_policy() {
+    getent -s sss group 'ww cr users' >/dev/null || {
+        print_error "Worldwide cleanroom group is not resolvable."
+        return 1
+    }
+    install -d -o root -g root -m 700 "$STATE_DIR" || return 1
+    touch "$STATE_DIR/WW_KIT_AUTHORIZED" || return 1
+    if ! install_dr_workstation_manager; then
+        rm -f "$STATE_DIR/WW_KIT_AUTHORIZED"
+        install_dr_workstation_manager || true
+        return 1
+    fi
+}
+
 install_dr_workstation_manager() {
     print_info "Installing Ontrack workstation user management command..."
 
@@ -2737,7 +2760,7 @@ install_dr_workstation_manager() {
 EOF
     # Install the contained entry point before granting the additional group.
     # Site administrators must confirm trusted distribution ACLs before opting in.
-    if [ -f "$STATE_DIR/WW_KIT_AUTHORIZED" ]; then
+    if [ -f "$STATE_DIR/WW_KIT_AUTHORIZED" ] && [ ! -e "$STATE_DIR/WW_KIT_DISABLED" ]; then
         if ! getent -s sss group 'ww cr users' >/dev/null || ! install_root_kit_launcher; then
             rm -f "$staged"; return 1
         fi
@@ -3663,7 +3686,7 @@ EOF
     # Fixed KIT tools mount helper. This preserves the expected path:
     #   /mnt/x -> //TOOLS_SERVER/Tools
     # but avoids depending on autofs for the fixed mount point.
-    install_fixed_kit_mount_helper
+    install_fixed_kit_mount_helper || return 1
 
     # User-facing wrapper. The post-join script installs a tightly scoped
     # sudoers rule that allows only /usr/local/bin/mount-kit-tools to run
@@ -4534,20 +4557,16 @@ main() {
                     repair_desktop_workflow kit || return 1
                     read -r -p 'Confirm site KIT distribution and dependencies are trusted and protected from unauthorized writes; type ENABLE: ' confirm_ww
                     [ "$confirm_ww" = ENABLE ] || return 1
-                    getent -s sss group 'ww cr users' >/dev/null || return 1
-                    install -d -o root -g root -m 700 "$STATE_DIR" || return 1
-                    touch "$STATE_DIR/WW_KIT_AUTHORIZED" || return 1
-                    if ! install_dr_workstation_manager; then
-                        rm -f "$STATE_DIR/WW_KIT_AUTHORIZED"
-                        install_dr_workstation_manager || true
-                        return 1
-                    fi
+                    rm -f "$STATE_DIR/WW_KIT_DISABLED" || return 1
+                    activate_worldwide_kit_policy || return 1
                     ;;
                 *) return 2 ;;
             esac
             return ;;
         --disable-worldwide-kit)
             [ "$#" -eq 1 ] || exit 2
+            install -d -o root -g root -m 700 "$STATE_DIR" || return 1
+            touch "$STATE_DIR/WW_KIT_DISABLED" || return 1
             rm -f "$STATE_DIR/WW_KIT_AUTHORIZED" || return 1
             install_dr_workstation_manager; return ;;
         --upgrade)
@@ -4651,8 +4670,8 @@ fi
     enable_sssd
     configure_realm_permissions
     configure_gdm_login_prompt
-    install_dr_workstation_manager
-    configure_autofs_cifs
+    install_dr_workstation_manager || exit 1
+    configure_autofs_cifs || exit 1
     configure_sudoers
     configure_samba
     configure_wins_resolution
@@ -4660,6 +4679,17 @@ fi
     check_display_manager
 
     if verify_join; then
+        # Automatic only at centrally approved sites; explicit opt-out survives reruns.
+        if worldwide_kit_site_approved && [ ! -e "$STATE_DIR/WW_KIT_DISABLED" ]; then
+            activate_worldwide_kit_policy || {
+                print_error "Automatic worldwide KIT authorization failed; post-join completion not recorded."
+                exit 1
+            }
+        elif [ -e "$STATE_DIR/WW_KIT_DISABLED" ]; then
+            print_info "Worldwide KIT authorization explicitly disabled on this workstation."
+        else
+            print_info "Worldwide KIT automatic authorization not approved for this office yet."
+        fi
         echo ""
         save_state "POSTJOIN_COMPLETE"
         rm -f /etc/motd 2>/dev/null || true
