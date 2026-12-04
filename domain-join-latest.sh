@@ -4280,7 +4280,18 @@ DR_RUNNER
     cat > "$staged/launch-kit" <<'DR_LAUNCH'
 #!/bin/bash
 set -u
+export LC_ALL=C
+added=0
+cleanup() {
+    if [ "$added" -eq 1 ]; then
+        if ! xhost -SI:localuser:root >/dev/null 2>&1; then
+            echo "Warning: could not revoke temporary root display access." >&2
+        fi
+        added=0
+    fi
+}
 fail() {
+    cleanup
     echo "$*" >&2
     if [ -t 0 ]; then read -r -p "Press Enter to close..." _ || true; fi
     exit 1
@@ -4288,7 +4299,36 @@ fail() {
 sudo -n -l /usr/local/sbin/dr-launch-kit >/dev/null 2>&1 ||
     fail "KIT launch is not authorized for this account. Contact your workstation administrator."
 /usr/local/bin/mount-kit-tools || fail "Unable to mount Tools."
-sudo -n /usr/local/sbin/dr-launch-kit || fail "KIT launch failed. Contact your workstation administrator."
+[ -n "${DISPLAY:-}" ] || fail "KIT requires a graphical desktop session."
+command -v xhost >/dev/null 2>&1 || fail "xhost is missing; contact your workstation administrator."
+command -v flock >/dev/null 2>&1 || fail "flock is missing; contact your workstation administrator."
+# Only local X displays are supported by this workaround.
+[[ "$DISPLAY" =~ ^:[0-9]+(\.[0-9]+)?$ ]] ||
+    fail "Unsupported display address; launch KIT from the local graphical desktop."
+umask 077
+lockdir="${XDG_RUNTIME_DIR:-}"
+[ -n "$lockdir" ] && [ -d "$lockdir" ] && [ -O "$lockdir" ] ||
+    fail "No user-owned session runtime directory."
+display_number="${DISPLAY%%.*}"
+exec 9>"$lockdir/dr-kit-display-${display_number#:}.lock" ||
+    fail "Could not open KIT session lock."
+flock -n 9 || fail "KIT is already launching or running in this display."
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+acl="$(xhost 2>&1)" || fail "Unable to inspect X11 display authorization: $acl"
+if ! grep -Eiq '^[[:space:]]*SI:localuser:root[[:space:]]*$' <<<"$acl"; then
+    xhost +SI:localuser:root >/dev/null 2>&1 ||
+        fail "Unable to authorize KIT on this display."
+    added=1
+fi
+# Keep the lock and temporary authorization until the foreground KIT process exits.
+sudo -n /usr/local/sbin/dr-launch-kit
+rc=$?
+cleanup
+[ "$rc" -eq 0 ] || fail "KIT launch failed (exit $rc). Contact your workstation administrator."
+exit 0
 DR_LAUNCH
     cat > "$staged/mount-kit-tools-autostart" <<'DR_AUTO'
 #!/bin/bash
