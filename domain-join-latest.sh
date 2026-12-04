@@ -43,7 +43,7 @@
 #   - Ubuntu 22.04 or newer
 #
 
-SCRIPT_VERSION="1.2.1"
+SCRIPT_VERSION="1.2.2"
 RUNNING_SCRIPT_VERSION="$SCRIPT_VERSION"
 APT_BACKGROUND_GUARD_ACTIVE=0
 APT_BACKGROUND_STOPPED_UNITS=""
@@ -2733,22 +2733,11 @@ install_dr_workstation_manager() {
 
 # Locally managed workstation users may also run the remaining managed helpers.
 %$DR_WORKSTATION_USERS_GROUP ALL=(root) NOPASSWD: /usr/local/bin/mount-kit-tools
-%$DR_WORKSTATION_USERS_GROUP ALL=(root) NOPASSWD: /usr/local/sbin/dr-post-mount-provision
 %$DR_WORKSTATION_USERS_GROUP ALL=(root) NOPASSWD: /usr/local/sbin/dr-launch-kit
 EOF
-    if [ "$DR_CLEANROOM_ROOT_APPROVED" = yes ]; then
-        if ! getent -s sss group 'ww cr users' >/dev/null; then
-            rm -f "$staged"
-            print_error "Cleanroom group not resolvable through SSSD"
-            return 1
-        fi
-        cat >> "$staged" <<'POLICY'
-%ww\ cr\ users ALL=(root) NOPASSWD: /usr/local/sbin/dr-post-mount-provision
-%ww\ cr\ users ALL=(root) NOPASSWD: /usr/local/sbin/dr-launch-kit
-POLICY
-    else
-        print_warning "Cleanroom root launcher expansion disabled pending network executable ACL approval."
-    fi
+    # Network ACL approval alone is insufficient: current KIT.sh copies a
+    # user-controlled credential cache as root. Do not expand root access.
+    print_warning "Worldwide KIT launch deferred until KIT credential handling is hardened."
     chmod 440 "$staged"
     chown root:root "$staged"
     if ! visudo -cf "$staged"; then
@@ -2756,6 +2745,8 @@ POLICY
         return 1
     fi
     mv -f "$staged" "$sudoers_file" || return 1
+    rm -f /etc/sudoers.d/{dr_post_mount_provision,99-dr_post_mount_provision,zz-dr_post_mount_provision}
+    visudo -c || return 1
 
 
     cat > /usr/local/sbin/dr-workstation << 'EOF'
@@ -2787,7 +2778,6 @@ add-user grants:
   - KIT access only (add-admin grants administrative sudo)
   - passwordless access to managed workstation helpers:
       /usr/local/bin/mount-kit-tools
-      /usr/local/sbin/dr-post-mount-provision
       /usr/local/sbin/dr-launch-kit
 
 Users should log out and back in after being added or removed.
@@ -3024,9 +3014,9 @@ set -u
 LOG="/var/log/dr-launch-kit.log"
 KIT_LAUNCHER="__KIT_LAUNCHER_PATH__"
 
-if [ "${1:-}" = "--sudo-self-test" ]; then
-    exit 0
-fi
+if [ "$#" -eq 1 ] && [ "$1" = "--sudo-self-test" ]; then exit 0; fi
+[ "$#" -eq 0 ] || { echo "KIT launcher accepts no arguments." >&2; exit 1; }
+mountpoint -q /mnt/x || { echo "Tools is not mounted." >&2; exit 1; }
 
 {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] Launch requested by: ${SUDO_USER:-unknown}"
@@ -3045,7 +3035,7 @@ if [ ! -r "$KIT_LAUNCHER" ]; then
 fi
 
 cd "$(dirname "$KIT_LAUNCHER")" || exit 1
-bash "$KIT_LAUNCHER" "$@"
+/bin/bash "$KIT_LAUNCHER"
 status=$?
 
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] KIT exited with status: $status" >> "$LOG" 2>/dev/null || true
@@ -3091,62 +3081,13 @@ state_has() {
     [ -f "\$STATE_DIR/\$1" ]
 }
 
-install_root_kit_launcher_helper() {
-    local escaped_kit_launcher_path
-
-    # Quote the nested heredoc so runtime variables are not expanded by
-    # dr-post-mount-provision while it is generating the helper.
-    cat > /usr/local/sbin/dr-launch-kit << 'EOF2'
-#!/bin/bash
-set -u
-
-LOG="/var/log/dr-launch-kit.log"
-KIT_LAUNCHER="__KIT_LAUNCHER_PATH__"
-
-mkdir -p "\$(dirname "\$LOG")" 2>/dev/null || true
-touch "\$LOG" 2>/dev/null || true
-chmod 644 "\$LOG" 2>/dev/null || true
-
-{
-    echo "[\$(date '+%Y-%m-%d %H:%M:%S')] Launch requested by: \${SUDO_USER:-unknown}"
-    echo "KIT_LAUNCHER=\$KIT_LAUNCHER"
-} >> "\$LOG" 2>/dev/null || true
-
-if [ "\${1:-}" = "--sudo-self-test" ]; then
-    exit 0
-fi
-
-if [ ! -f "\$KIT_LAUNCHER" ]; then
-    echo "KIT launcher not found: \$KIT_LAUNCHER" | tee -a "\$LOG" >&2
-    echo "Verify Tool Server is mounted at /mnt/x, then try again." >&2
-    exit 1
-fi
-
-if [ ! -r "\$KIT_LAUNCHER" ]; then
-    echo "KIT launcher is not readable: \$KIT_LAUNCHER" | tee -a "\$LOG" >&2
-    exit 1
-fi
-
-cd "\$(dirname "\$KIT_LAUNCHER")" || exit 1
-bash "\$KIT_LAUNCHER" "\$@"
-status=\$?
-
-echo "[\$(date '+%Y-%m-%d %H:%M:%S')] KIT exited with status: \$status" >> "\$LOG" 2>/dev/null || true
-exit "\$status"
-EOF2
-    escaped_kit_launcher_path="\$(printf '%s\n' "\$KIT_LAUNCHER_PATH" | sed 's/[#&]/\\&/g')"
-    sed -i "s#__KIT_LAUNCHER_PATH__#\$escaped_kit_launcher_path#g" /usr/local/sbin/dr-launch-kit
-
-    chmod 755 /usr/local/sbin/dr-launch-kit
-    chown root:root /usr/local/sbin/dr-launch-kit
-}
-
 if [ "\${1:-}" = "--sudo-self-test" ]; then
     exit 0
 fi
 
 if [ "\$(id -u)" -ne 0 ]; then
-    exec sudo -n /usr/local/sbin/dr-post-mount-provision "\$@"
+    echo "System provisioning requires a workstation administrator." >&2
+    exit 1
 fi
 
 mkdir -p "\$STATE_DIR"
@@ -3173,7 +3114,6 @@ if ! mountpoint -q /mnt/x; then
     exit 0
 fi
 
-install_root_kit_launcher_helper
 
 install_kit() {
     local kit_dir
@@ -3218,107 +3158,6 @@ install_kit() {
     fi
 }
 
-install_kit_desktop_shortcut_for_user() {
-    local user="\$1"
-    local home="\$2"
-    local uid="\$3"
-    local kit_launcher
-    local wrapper
-    local desktop_file
-    local desktop_copy
-
-    [ -d "\$home" ] || return 0
-    kit_launcher="\$KIT_LAUNCHER_PATH"
-
-    if [ ! -f "\$kit_launcher" ]; then
-        log "KIT launcher not found for \$user at \$kit_launcher; shortcut not installed."
-        return 0
-    fi
-
-    mkdir -p "\$home/Desktop" "\$home/.local/share/applications" "\$home/.local/bin"
-
-    # The vendor KIT installer may create a desktop file that points back at
-    # KIT-installer-modified.sh. Replace/repair it with a deterministic launcher
-    # that always starts the canonical local KIT launcher.
-    wrapper="\$home/.local/bin/dr-launch-kit"
-    cat > "\$wrapper" << 'EOF2'
-#!/bin/bash
-set +e
-
-echo "Launching KIT..."
-sudo -n /usr/local/sbin/dr-launch-kit "\$@"
-rc=\$?
-
-if [ -z "\${rc:-}" ]; then
-    rc=1
-fi
-
-if [ "\$rc" -ne 0 ]; then
-    echo
-    echo "KIT launch failed with exit code \$rc."
-    echo "See /var/log/dr-launch-kit.log for details."
-    echo
-    read -r -p "Press Enter to close..." _
-fi
-
-exit "\$rc"
-EOF2
-    chmod 755 "\$wrapper"
-
-    desktop_file="\$home/.local/share/applications/dr-kit.desktop"
-    desktop_copy="\$home/Desktop/KIT.desktop"
-
-    cat > "\$desktop_file" << EOF2
-[Desktop Entry]
-Version=1.0
-Name=KIT
-Comment=Launch KIT imaging tools
-Exec=\$wrapper
-Icon=drive-harddisk
-Terminal=true
-Type=Application
-Categories=Utility;System;
-StartupNotify=true
-EOF2
-
-    chmod 755 "\$desktop_file"
-    cp -f "\$desktop_file" "\$desktop_copy"
-    chmod 755 "\$desktop_copy"
-
-    chown -R "\$uid:\$uid" "\$home/Desktop" "\$home/.local" 2>/dev/null || chown -R "\$user:\$user" "\$home/Desktop" "\$home/.local" 2>/dev/null || true
-
-    # GNOME/Nautilus marks downloaded or newly-created desktop files as
-    # untrusted until the user enables launching. Best effort: pre-trust the
-    # desktop entry when gio/gvfs metadata is available in the login session.
-    # This may be skipped on non-GNOME desktops without breaking the launcher.
-    if command -v gio >/dev/null 2>&1; then
-        sudo -u "\$user" gio set "\$desktop_copy" metadata::trusted true >/dev/null 2>&1 || true
-        sudo -u "\$user" gio info "\$desktop_copy" >/dev/null 2>&1 || true
-    fi
-
-    if grep -q 'KIT-installer-modified.sh' "\$desktop_copy" 2>/dev/null; then
-        log "WARNING: repaired KIT shortcut for \$user still references installer unexpectedly."
-    else
-        log "Installed trusted KIT desktop shortcut for \$user at \$desktop_copy -> \$kit_launcher"
-    fi
-}
-
-install_kit_desktop_shortcuts() {
-    if [ ! -f "\$KIT_LAUNCHER_PATH" ]; then
-        log "KIT launcher not found at \$KIT_LAUNCHER_PATH; desktop shortcut not installed."
-        return 0
-    fi
-
-    while IFS=: read -r user _ uid gid _ home shell; do
-        [ -z "\$home" ] && continue
-        [ "\$home" = "/" ] && continue
-        [ "\$uid" -lt 1000 ] 2>/dev/null && continue
-        install_kit_desktop_shortcut_for_user "\$user" "\$home" "\$uid"
-    done < <(getent passwd)
-
-    state_mark "KIT_DESKTOP_SHORTCUTS_CONFIGURED"
-}
-
 find_wallpaper_source() {
     if [ -n "\$BRAND_WALLPAPER_SOURCE" ] && [ -f "\$BRAND_WALLPAPER_SOURCE" ]; then
         echo "\$BRAND_WALLPAPER_SOURCE"
@@ -3349,38 +3188,6 @@ find_wallpaper_source() {
     return 1
 }
 
-configure_wallpaper_for_user() {
-    local user="\$1"
-    local home="\$2"
-    local uid="\$3"
-    local wallpaper_uri="file://\$4"
-
-    [ -d "\$home" ] || return 0
-
-    mkdir -p "\$home/.config/autostart" "\$home/.local/bin"
-
-    cat > "\$home/.local/bin/dr-apply-company-wallpaper" << EOF2
-#!/bin/bash
-if command -v gsettings >/dev/null 2>&1; then
-    gsettings set org.gnome.desktop.background picture-uri '${wallpaper_uri}' 2>/dev/null || true
-    gsettings set org.gnome.desktop.background picture-uri-dark '${wallpaper_uri}' 2>/dev/null || true
-    gsettings set org.gnome.desktop.background picture-options 'zoom' 2>/dev/null || true
-fi
-EOF2
-    chmod +x "\$home/.local/bin/dr-apply-company-wallpaper"
-
-    cat > "\$home/.config/autostart/dr-company-wallpaper.desktop" << EOF2
-[Desktop Entry]
-Type=Application
-Name=Apply Company Wallpaper
-Exec=\$home/.local/bin/dr-apply-company-wallpaper
-X-GNOME-Autostart-enabled=true
-NoDisplay=true
-EOF2
-
-    chown -R "\$uid:\$uid" "\$home/.config" "\$home/.local" 2>/dev/null || chown -R "\$user:\$user" "\$home/.config" "\$home/.local" 2>/dev/null || true
-}
-
 install_wallpaper() {
     local source
     local ext
@@ -3408,18 +3215,10 @@ picture-options='zoom'
 EOF2
     dconf update >/dev/null 2>&1 || true
 
-    while IFS=: read -r user _ uid gid _ home shell; do
-        [ -z "\$home" ] && continue
-        [ "\$home" = "/" ] && continue
-        [ "\$uid" -lt 1000 ] 2>/dev/null && continue
-        configure_wallpaper_for_user "\$user" "\$home" "\$uid" "\$dest"
-    done < <(getent passwd)
-
     state_mark "COMPANY_WALLPAPER_CONFIGURED"
 }
 
 install_kit
-install_kit_desktop_shortcuts
 install_wallpaper
 exit 0
 EOF
@@ -3427,6 +3226,11 @@ EOF
     chmod 755 /usr/local/sbin/dr-post-mount-provision
     chown root:root /usr/local/sbin/dr-post-mount-provision
 
+    install_user_desktop_provision || return 1
+    rm -f /etc/sudoers.d/{dr_post_mount_provision,99-dr_post_mount_provision,zz-dr_post_mount_provision}
+}
+
+install_user_desktop_provision() {
     # User-session desktop provisioning. GNOME's Allow Launching trust bit is
     # GVFS metadata stored in the logged-in user's session, so root cannot
     # reliably stamp it for another user. This helper is intentionally
@@ -3436,7 +3240,7 @@ EOF
 #!/bin/bash
 set -euo pipefail
 
-WORKSPACE_VERSION="1.1"
+WORKSPACE_VERSION="1.2"
 KIT_INSTALLER_PATH="${KIT_INSTALLER_PATH}"
 LOG_FILE="\${HOME:-/tmp}/.dr-user-session-init.log"
 ONTRACK_LOG_DIR="\${HOME:-/tmp}/.local/share/ontrack/logs"
@@ -3531,6 +3335,7 @@ repair_bookmarks() {
 repair_aliases() {
     local bashrc="\$user_home/.bashrc"
     touch "\$bashrc"
+    sed -i "s|^alias kit=\x27sudo -n /usr/local/sbin/dr-launch-kit\x27\$|alias kit=\x27/usr/local/bin/launch-kit\x27|" "\$bashrc"
     grep -q '# BEGIN Ontrack Recovery Workstation aliases' "\$bashrc" 2>/dev/null && return 0
     cat >> "\$bashrc" << 'EOF2'
 
@@ -3542,7 +3347,7 @@ alias firmware='cd /mnt/x/Firmware'
 alias audit='cd /mnt/x/Audit'
 alias recoverynotes='cd "$HOME/Recovery Notes"'
 alias drlogs='cd "$HOME/.local/share/ontrack/logs"'
-alias kit='sudo -n /usr/local/sbin/dr-launch-kit'
+alias kit='/usr/local/bin/launch-kit'
 # END Ontrack Recovery Workstation aliases
 EOF2
 }
@@ -3589,25 +3394,7 @@ fi
 wrapper="\$bin_dir/dr-launch-kit"
 cat > "\$wrapper" << 'EOF2'
 #!/bin/bash
-set +e
-
-echo "Launching KIT..."
-sudo -n /usr/local/sbin/dr-launch-kit "\$@"
-rc=\$?
-
-if [ -z "\${rc:-}" ]; then
-    rc=1
-fi
-
-if [ "\$rc" -ne 0 ]; then
-    echo
-    echo "KIT launch failed with exit code \$rc."
-    echo "See /var/log/dr-launch-kit.log for details."
-    echo
-    read -r -p "Press Enter to close..." _
-fi
-
-exit "\$rc"
+exec /usr/local/bin/launch-kit
 EOF2
 chmod 755 "\$wrapper"
 
@@ -3618,7 +3405,7 @@ cat > "\$kit_app" << EOF2
 Version=1.0
 Name=KIT
 Comment=Launch KIT imaging tools
-Exec=\$wrapper
+Exec=/usr/local/bin/launch-kit
 Icon=drive-harddisk
 Terminal=true
 Type=Application
@@ -3639,14 +3426,14 @@ done
 link_resource() {
     local name="\$1" target="\$2"
     local link="\$resources_dir/\$name"
-    rm -rf "\$link" 2>/dev/null || true
-    ln -s "\$target" "\$link" 2>/dev/null || true
+    if [ -L "\$link" ]; then rm -f "\$link"; fi
+    [ -e "\$link" ] || ln -s "\$target" "\$link" 2>/dev/null || true
 }
 
 link_resource "Tool Server" "/mnt/x"
-rm -rf "$resources_dir/Logical Recovery Tools" 2>/dev/null || true
+[ ! -L "\$resources_dir/Logical Recovery Tools" ] || rm -f "\$resources_dir/Logical Recovery Tools"
 link_resource "DRTools" "/mnt/x/DRTools"
-rm -rf "$resources_dir/Physical Recovery Tools" 2>/dev/null || true
+[ ! -L "\$resources_dir/Physical Recovery Tools" ] || rm -f "\$resources_dir/Physical Recovery Tools"
 link_resource "CRTools" "/mnt/x/CRTools"
 link_resource "Firmware" "/mnt/x/Firmware"
 link_resource "Audit Resources" "/mnt/x/Audit"
@@ -3693,58 +3480,6 @@ EOF
     chmod 755 /usr/local/bin/dr-user-desktop-provision
     chown root:root /usr/local/bin/dr-user-desktop-provision
 
-    # Permit the selected domain user to run only the post-mount provisioning
-    # helper without a password. It must sort late for the same reason as the
-    # mount helper sudoers file.
-    local provision_user="${DOMAIN_SUDO_USER:-}"
-    rm -f /etc/sudoers.d/dr_post_mount_provision /etc/sudoers.d/99-dr_post_mount_provision
-    if [ -n "$provision_user" ] && [ "$provision_user" != "root" ]; then
-        local provision_sudoers_file="/etc/sudoers.d/zz-dr_post_mount_provision"
-        cat > "$provision_sudoers_file" << EOF
-# Managed by DR Domain Join
-$provision_user ALL=(root) NOPASSWD: /usr/local/sbin/dr-post-mount-provision
-EOF
-        chmod 440 "$provision_sudoers_file"
-        chown root:root "$provision_sudoers_file"
-        if visudo -cf "$provision_sudoers_file" >/dev/null 2>&1; then
-            print_info "Configured passwordless post-mount provisioning permission for $provision_user"
-            if getent passwd "$provision_user" >/dev/null 2>&1; then
-                if su - "$provision_user" -c 'sudo -n /usr/local/sbin/dr-post-mount-provision --sudo-self-test >/dev/null 2>&1'; then
-                    print_info "Validated post-mount provisioning sudo permission for $provision_user"
-                else
-                    print_warning "Could not validate passwordless post-mount provisioning permission for $provision_user"
-                fi
-            fi
-        else
-            print_warning "Post-mount provisioning sudoers validation failed; removing $provision_sudoers_file"
-            rm -f "$provision_sudoers_file"
-        fi
-    else
-        print_warning "No domain user available for passwordless post-mount provisioning rule"
-    fi
-
-    # Permit the selected domain user to launch KIT through a narrow root-owned
-    # helper without typing an admin password. The desktop shortcut calls only
-    # /usr/local/sbin/dr-launch-kit; it does not grant general sudo/bash access.
-    local kit_user="${DOMAIN_SUDO_USER:-}"
-    rm -f /etc/sudoers.d/dr_launch_kit /etc/sudoers.d/99-dr_launch_kit
-    if [ -n "$kit_user" ] && [ "$kit_user" != "root" ]; then
-        local kit_sudoers_file="/etc/sudoers.d/zz-dr_launch_kit"
-        cat > "$kit_sudoers_file" << EOF
-# Managed by DR Domain Join
-$kit_user ALL=(root) NOPASSWD: /usr/local/sbin/dr-launch-kit
-EOF
-        chmod 440 "$kit_sudoers_file"
-        chown root:root "$kit_sudoers_file"
-        if visudo -cf "$kit_sudoers_file" >/dev/null 2>&1; then
-            print_info "Configured passwordless KIT launch permission for $kit_user"
-        else
-            print_warning "KIT launcher sudoers validation failed; removing $kit_sudoers_file"
-            rm -f "$kit_sudoers_file"
-        fi
-    else
-        print_warning "No domain user available for passwordless KIT launcher rule"
-    fi
 }
 
 
@@ -4431,6 +4166,7 @@ parse_args() {
                 echo "  --full-reconfigure  Engineering override for a completed workstation."
                 echo "  --repair-mount      Refresh only the Tools mount helper."
                 echo "  --repair-permissions Refresh managed sudoers and workstation manager."
+                echo "  --repair-desktop    Repair desktop launchers and provisioning policy."
                 exit 0
                 ;;
             -*)
@@ -4543,13 +4279,16 @@ exit "$status"
 DR_RUNNER
     cat > "$staged/launch-kit" <<'DR_LAUNCH'
 #!/bin/bash
-set -eu
-if ! sudo -n -l /usr/local/sbin/dr-launch-kit >/dev/null 2>&1; then
-    echo "KIT launch is not authorized for this account. Contact your workstation administrator." >&2
+set -u
+fail() {
+    echo "$*" >&2
+    if [ -t 0 ]; then read -r -p "Press Enter to close..." _ || true; fi
     exit 1
-fi
-/usr/local/bin/mount-kit-tools
-exec sudo -n /usr/local/sbin/dr-launch-kit
+}
+sudo -n -l /usr/local/sbin/dr-launch-kit >/dev/null 2>&1 ||
+    fail "KIT launch is not authorized for this account. Contact your workstation administrator."
+/usr/local/bin/mount-kit-tools || fail "Unable to mount Tools."
+sudo -n /usr/local/sbin/dr-launch-kit || fail "KIT launch failed. Contact your workstation administrator."
 DR_LAUNCH
     cat > "$staged/mount-kit-tools-autostart" <<'DR_AUTO'
 #!/bin/bash
@@ -4576,6 +4315,31 @@ DR_AUTO
         mv -f -- "$staged/$dest" "/usr/local/bin/$dest" || { rm -rf -- "$staged"; return 1; }
     done
     rmdir "$staged"
+}
+
+repair_desktop_workflow() {
+    local backup path confirm
+    state_is_postjoin_complete || { print_error 'Repair requires completed provisioning state'; return 1; }
+    load_config || return 1
+    if pgrep -ix 'KIT|ORBIT' >/dev/null; then
+        print_error 'KIT or ORBIT process detected; repair refused.'; return 1
+    fi
+    read -r -p 'Confirm no recovery, imaging or firmware work is active; type IDLE: ' confirm
+    [ "$confirm" = IDLE ] || return 1
+    backup="$(new_backup_dir desktop)" || return 1
+    for path in /usr/local/bin/dr-user-desktop-provision /usr/local/bin/launch-kit /usr/local/bin/mount-kit-tools-desktop-runner /usr/local/bin/mount-kit-tools-autostart /usr/local/sbin/dr-launch-kit /usr/local/sbin/dr-post-mount-provision /usr/local/sbin/dr-workstation /etc/sudoers.d; do
+        [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
+    done
+    print_info "Desktop repair backup: $backup"
+    install_post_mount_provision_helper || return 1
+    install_repaired_desktop_wrappers || return 1
+    install_dr_workstation_manager || return 1
+    for path in /usr/local/bin/dr-user-desktop-provision /usr/local/bin/launch-kit /usr/local/bin/mount-kit-tools-desktop-runner /usr/local/bin/mount-kit-tools-autostart /usr/local/sbin/dr-launch-kit /usr/local/sbin/dr-post-mount-provision /usr/local/sbin/dr-workstation; do
+        bash -n "$path" || return 1
+    done
+    visudo -c || return 1
+    print_info 'Desktop repair complete. Run dr-user-desktop-provision from the engineer session.'
+    print_info 'Existing KIT launch grants retained; worldwide root access not expanded.'
 }
 
 repair_workstation_helpers() {
@@ -4629,7 +4393,7 @@ upgrade_workstation() {
     backup="$(new_backup_dir workstation-upgrade)" || return 1
     chmod 700 "$backup"
     local path
-    for path in /etc/chrony /etc/chrony.conf /etc/sssd/sssd.conf /etc/sudoers.d/zz-dr_workstation_users /usr/local/sbin/dr-workstation /usr/local/bin/mount-kit-tools /usr/local/bin/mount-kit-tools-desktop-runner /usr/local/bin/launch-kit /usr/local/bin/mount-kit-tools-autostart; do
+    for path in /etc/chrony /etc/chrony.conf /etc/sssd/sssd.conf /etc/sudoers.d/zz-dr_workstation_users /usr/local/sbin/dr-workstation /usr/local/bin/mount-kit-tools /usr/local/bin/mount-kit-tools-desktop-runner /usr/local/bin/launch-kit /usr/local/bin/mount-kit-tools-autostart /usr/local/bin/dr-user-desktop-provision /usr/local/sbin/dr-launch-kit /usr/local/sbin/dr-post-mount-provision /etc/sudoers.d; do
         [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
     done
     print_info "Backup: $backup (retain for manual rollback)"
@@ -4648,6 +4412,7 @@ upgrade_workstation() {
     fi
     install_dr_workstation_manager || return 1
     install_fixed_kit_mount_helper || return 1
+    install_post_mount_provision_helper || return 1
     install_repaired_desktop_wrappers || return 1
     audit_workstation
     print_info 'Targeted upgrade applied. Reauthenticate and test as an engineer.'
@@ -4666,6 +4431,7 @@ main() {
         --audit) [ "$#" -eq 1 ] || exit 2; audit_workstation; return ;;
         --repair-mount) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers mount; return ;;
         --repair-permissions) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers permissions; return ;;
+        --repair-desktop) [ "$#" -eq 1 ] || exit 2; repair_desktop_workflow; return ;;
         --upgrade)
             case "${2:-}" in
                 --dry-run) [ "$#" -eq 2 ] || exit 2; upgrade_workstation dry-run ;;
