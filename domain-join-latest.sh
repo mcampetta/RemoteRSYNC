@@ -43,7 +43,7 @@
 #   - Ubuntu 22.04 or newer
 #
 
-SCRIPT_VERSION="1.2.2"
+SCRIPT_VERSION="1.2.3"
 RUNNING_SCRIPT_VERSION="$SCRIPT_VERSION"
 APT_BACKGROUND_GUARD_ACTIVE=0
 APT_BACKGROUND_STOPPED_UNITS=""
@@ -2735,9 +2735,17 @@ install_dr_workstation_manager() {
 %$DR_WORKSTATION_USERS_GROUP ALL=(root) NOPASSWD: /usr/local/bin/mount-kit-tools
 %$DR_WORKSTATION_USERS_GROUP ALL=(root) NOPASSWD: /usr/local/sbin/dr-launch-kit
 EOF
-    # Network ACL approval alone is insufficient: current KIT.sh copies a
-    # user-controlled credential cache as root. Do not expand root access.
-    print_warning "Worldwide KIT launch deferred until KIT credential handling is hardened."
+    # Install the contained entry point before granting the additional group.
+    # Site administrators must confirm trusted distribution ACLs before opting in.
+    if [ -f "$STATE_DIR/WW_KIT_AUTHORIZED" ]; then
+        if ! getent -s sss group 'ww cr users' >/dev/null || ! install_root_kit_launcher; then
+            rm -f "$staged"; return 1
+        fi
+        printf '%s\n' '%ww\ cr\ users ALL=(root) NOPASSWD: /usr/local/sbin/dr-launch-kit' >> "$staged"
+        print_info "Worldwide cleanroom KIT authorization enabled."
+    else
+        print_info "Worldwide KIT authorization requires administrator activation."
+    fi
     chmod 440 "$staged"
     chown root:root "$staged"
     if ! visudo -cf "$staged"; then
@@ -3002,50 +3010,71 @@ EOF
 # ── Post-mount provisioning helper ───────────────────────────────────────────
 
 install_root_kit_launcher() {
-    local escaped_kit_launcher_path
-
-    # The desktop and shell entrypoints always target this local root-owned
-    # helper. Runtime build selection lives on the Tool Server so Development
-    # can publish newer Frozen/UA builds without reprovisioning workstations.
-    cat > /usr/local/sbin/dr-launch-kit << 'EOF'
-#!/bin/bash
-set -u
-
-LOG="/var/log/dr-launch-kit.log"
-KIT_LAUNCHER="__KIT_LAUNCHER_PATH__"
-
-if [ "$#" -eq 1 ] && [ "$1" = "--sudo-self-test" ]; then exit 0; fi
-[ "$#" -eq 0 ] || { echo "KIT launcher accepts no arguments." >&2; exit 1; }
-mountpoint -q /mnt/x || { echo "Tools is not mounted." >&2; exit 1; }
-
-{
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] Launch requested by: ${SUDO_USER:-unknown}"
-    echo "KIT_LAUNCHER=$KIT_LAUNCHER"
-} >> "$LOG" 2>/dev/null || true
-
-if [ ! -f "$KIT_LAUNCHER" ]; then
-    echo "KIT launcher not found: $KIT_LAUNCHER" | tee -a "$LOG" >&2
-    echo "Verify Tool Server is mounted at /mnt/x, then try again." >&2
-    exit 1
-fi
-
-if [ ! -r "$KIT_LAUNCHER" ]; then
-    echo "KIT launcher is not readable: $KIT_LAUNCHER" | tee -a "$LOG" >&2
-    exit 1
-fi
-
-cd "$(dirname "$KIT_LAUNCHER")" || exit 1
-/bin/bash "$KIT_LAUNCHER"
-status=$?
-
-echo "[$(date '+%Y-%m-%d %H:%M:%S')] KIT exited with status: $status" >> "$LOG" 2>/dev/null || true
-exit "$status"
-EOF
-
-    escaped_kit_launcher_path="$(printf '%s\n' "$KIT_LAUNCHER_PATH" | sed 's/[#&]/\&/g')"
-    sed -i "s#__KIT_LAUNCHER_PATH__#$escaped_kit_launcher_path#g" /usr/local/sbin/dr-launch-kit
-    chmod 755 /usr/local/sbin/dr-launch-kit
-    chown root:root /usr/local/sbin/dr-launch-kit
+    local staged
+    [[ "$KIT_LAUNCHER_PATH" == /mnt/x/DRTools/frozen/Imaging/KIT-Linux.sh || "$KIT_LAUNCHER_PATH" == /mnt/x/DRTools/Frozen/Imaging/KIT-Linux.sh ]] || { print_error "Unexpected KIT launcher path"; return 1; }
+    staged="$(mktemp /usr/local/sbin/.dr-launch-kit.XXXXXXXX)" || return 1
+    {
+        printf '#!/bin/bash\nKIT_LAUNCHER="%s"\n' "$KIT_LAUNCHER_PATH"
+        cat <<'DR_ROOT_KIT'
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+die() { echo "$*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "Root launcher requires sudo."
+if [ "$#" -eq 1 ] && [ "$1" = --sudo-self-test ]; then exit 0; fi
+[ "$#" -eq 2 ] && [ "$1" = --cache ] || die "Launch from the authenticated desktop."
+uid="${SUDO_UID:-}"
+[[ "$uid" =~ ^[1-9][0-9]*$ ]] || die "Missing invoking identity."
+engineer="$(getent passwd "$uid" | cut -d: -f1)"
+[ -n "$engineer" ] && [ "$(id -u "$engineer")" = "$uid" ] || die "Invalid invoking identity."
+cache="$2"
+[[ "$cache" =~ ^FILE:/tmp/krb5cc_($uid)(_[A-Za-z0-9]+)?$ ]] || die "Invalid session cache identifier."
+file="${cache#FILE:}"
+[[ "${DISPLAY:-}" =~ ^:[0-9]+(\.[0-9]+)?$ ]] || die "Local X11 display required."
+mountpoint -q /mnt/x || die "Tools not mounted."
+[[ "$(findmnt -n -o FSTYPE --mountpoint /mnt/x)" == cifs ]] || die "Unexpected Tools filesystem."
+install -d -o root -g root -m 700 /run/dr-kit
+exec 9>/run/dr-kit/launch.lock
+flock -n 9 || die "Another KIT launch is active."
+pgrep -ix "KIT|ORBIT" >/dev/null && die "Recovery application already active."
+# Open and validate the original credential under the engineer UID, before
+# crossing into a root-only private tmpfs. No host-side intermediate copy.
+# Python opens O_NOFOLLOW and verifies the opened descriptor, not a pathname.
+runuser -u "$engineer" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$cache" /usr/bin/klist -s || die "Invalid or expired session ticket."
+export SUDO_UID="$uid" SUDO_USER="$engineer" SUDO_GID="$(id -g "$engineer")"
+export KIT_LAUNCHER
+cd /
+runuser -u "$engineer" -- env -i PATH=/usr/bin:/bin /usr/bin/python3 -c '
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+s = os.fstat(fd)
+if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or stat.S_IMODE(s.st_mode) != 0o600 or not 0 < s.st_size <= 1048576:
+    raise SystemExit("Invalid credential file")
+with os.fdopen(fd, "rb") as f:
+    data = f.read(1048577)
+if not 0 < len(data) <= 1048576:
+    raise SystemExit("Invalid credential size")
+sys.stdout.buffer.write(data)
+' "$file" | unshare --mount --propagation unchanged /bin/bash -c '
+    set -euo pipefail
+    umask 077
+    mount --make-private /tmp
+    mount -t tmpfs -o mode=0700,nosuid,nodev,noexec tmpfs /tmp
+    cat > "/tmp/krb5cc_$SUDO_UID"
+    export KRB5CCNAME="FILE:/tmp/krb5cc_$SUDO_UID"
+    klist -s || exit 1
+    # X11 abstract sockets worked in the manual pilot; no host /tmp bind.
+    timeout 10s xhost >/dev/null
+    export KRB5CCNAME=FILE:/tmp/krb5cc_0
+    cd "$(dirname "$KIT_LAUNCHER")"
+    # Do not pass the credential stream to the legacy program as stdin.
+    exec /bin/bash "$KIT_LAUNCHER" </dev/null
+'
+DR_ROOT_KIT
+    } > "$staged" || { rm -f "$staged"; return 1; }
+    if ! bash -n "$staged" || ! chown root:root "$staged" || ! chmod 755 "$staged" || ! mv -f "$staged" /usr/local/sbin/dr-launch-kit; then
+        rm -f "$staged"; return 1
+    fi
 }
 
 install_post_mount_provision_helper() {
@@ -3053,7 +3082,7 @@ install_post_mount_provision_helper() {
 
     # Install/repair the canonical root launcher immediately. The launcher
     # delegates build selection to KIT_LAUNCHER_PATH on the Tool Server.
-    install_root_kit_launcher
+    install_root_kit_launcher || return 1
 
     cat > /usr/local/sbin/dr-post-mount-provision << EOF
 #!/bin/bash
@@ -3361,7 +3390,7 @@ show_workspace_ready_once() {
     local marker="\$user_home/.local/share/ontrack/workspace-welcome-v\$WORKSPACE_VERSION"
     [ -f "\$marker" ] && return 0
     mkdir -p "\$(dirname "\$marker")"
-    command -v notify-send >/dev/null 2>&1 && notify-send "Ontrack Recovery Workstation Ready" "Tool Server connected. Workspace verified." >/dev/null 2>&1 || true
+    command -v notify-send >/dev/null 2>&1 && notify-send "Ontrack Recovery Workstation Ready" "Desktop shortcuts configured. Tools connectivity is checked separately." >/dev/null 2>&1 || true
     touch "\$marker" 2>/dev/null || true
 }
 
@@ -3521,14 +3550,6 @@ CACHE_USER="$(getent passwd "$CRUID" | cut -d: -f1)"
 [ -n "$CACHE_USER" ] || die "Cannot resolve invoking UID $CRUID."
 [ "$(id -u "$CACHE_USER")" = "$CRUID" ] || die "Invoking identity mismatch."
 
-# Do not disturb an existing mount or silently accept an unrelated source.
-if mountpoint -q "$MOUNT_POINT"; then
-    [ "$(findmnt -n -o SOURCE --mountpoint "$MOUNT_POINT")" = "$SHARE" ] ||
-        die "An unexpected share is already mounted at $MOUNT_POINT."
-    echo "$SHARE is already mounted; existing mount left unchanged."
-    exit 0
-fi
-
 valid_cache() {
     local name="$1" file
     [[ "$name" =~ ^FILE:/tmp/krb5cc_($CRUID)(_[A-Za-z0-9]+)?$ ]] || return 1
@@ -3554,12 +3575,36 @@ else
     selected="${candidates[0]}"
 fi
 
+# Serialize mount decisions, never automatically unmount an existing share.
+install -d -o root -g root -m 700 /run/dr-tools || die "Cannot create mount lock directory."
+exec 9>/run/dr-tools/mount.lock
+flock -w 15 9 || die "Another Tools mount operation is busy."
+probe_access() {
+    timeout -k 5s 15s runuser -u "$CACHE_USER" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$selected" /usr/bin/test -r "$MOUNT_POINT/DRTools" &&
+    timeout -k 5s 15s runuser -u "$CACHE_USER" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$selected" /usr/bin/test -x "$MOUNT_POINT/DRTools" &&
+    timeout -k 5s 15s runuser -u "$CACHE_USER" -- env -i PATH=/usr/bin:/bin LC_ALL=C KRB5CCNAME="$selected" /usr/bin/head -c 1 "$MOUNT_POINT/DRTools/Frozen/Imaging/KIT-Linux.sh" >/dev/null
+}
+if mountpoint -q "$MOUNT_POINT"; then
+    [ "$(findmnt -n -o SOURCE --mountpoint "$MOUNT_POINT")" = "$SHARE" ] &&
+    [ "$(findmnt -n -o FSTYPE --mountpoint "$MOUNT_POINT")" = cifs ] ||
+        die "Unexpected mount at $MOUNT_POINT; contact administrator."
+    options="$(findmnt -n -o OPTIONS --mountpoint "$MOUNT_POINT")"
+    case ",$options," in
+        *,multiuser,*) ;;
+        *,cruid=$CRUID,*) echo "Legacy single-user mount retained; administrator migration required for cross-user access." >&2 ;;
+        *) die "Legacy Tools mount belongs to a different credential UID. Contact administrator for an idle-window migration." ;;
+    esac
+    probe_access || die "Existing Tools mount inaccessible to UID $CRUID. Reauthenticate or contact administrator; mount unchanged."
+    echo "Tools access verified for UID $CRUID."
+    exit 0
+fi
 mkdir -p "$MOUNT_POINT"
-echo "Mounting $SHARE using Kerberos credentials for UID $CRUID."
+echo "Mounting $SHARE using multiuser Kerberos credentials for UID $CRUID."
 # Match the successful pilot mount; cifs.upcall discovers this cache.
-if ! env KRB5CCNAME="$selected" mount -t cifs "$SHARE" "$MOUNT_POINT" -o "sec=krb5,cruid=$CRUID,vers=3.0"; then
+if ! env KRB5CCNAME="$selected" mount -t cifs "$SHARE" "$MOUNT_POINT" -o "sec=krb5,cruid=$CRUID,vers=3.0,multiuser"; then
     die "CIFS mount failed with a validated user cache; inspect kernel CIFS messages and request-key configuration."
 fi
+probe_access || die "Tools mounted but inaccessible to UID $CRUID; mount left unchanged."
 MOUNT_HELPER
     } > "$staged" || { rm -f "$staged"; return 1; }
     if ! bash -n "$staged" || ! chown root:root "$staged" || ! chmod 755 "$staged" ||
@@ -4167,6 +4212,8 @@ parse_args() {
                 echo "  --repair-mount      Refresh only the Tools mount helper."
                 echo "  --repair-permissions Refresh managed sudoers and workstation manager."
                 echo "  --repair-desktop    Repair desktop launchers and provisioning policy."
+                echo "  --repair-kit [--enable-worldwide]  Repair KIT; optionally authorize worldwide group."
+                echo "  --disable-worldwide-kit  Remove worldwide KIT grant."
                 exit 0
                 ;;
             -*)
@@ -4256,22 +4303,22 @@ quiet=0
 case "${1:-}" in
     --autostart|--autostart-quiet|--quiet-success) quiet=1 ;;
 esac
+echo "Repair desktop shortcuts"
+provision_status=0
+if [ -x /usr/local/bin/dr-user-desktop-provision ]; then
+    timeout -k 5s 30s /usr/local/bin/dr-user-desktop-provision || provision_status=$?
+fi
 echo "Mount DR Tools"
 if /usr/local/bin/mount-kit-tools; then
-    if [ -r /mnt/x/DRTools ] && [ -x /mnt/x/DRTools ]; then
-        echo "DR Tools mounted successfully at /mnt/x"
-        status=0
-        if [ -x /usr/local/bin/dr-user-desktop-provision ]; then
-            /usr/local/bin/dr-user-desktop-provision || echo "Desktop shortcut repair incomplete; contact workstation administrator."
-        fi
-    else
-        echo "Tools mounted but DRTools is inaccessible." >&2
-        status=1
-    fi
+    echo "DR Tools access verified at /mnt/x"
+    status=$provision_status
 else
     status=$?
     echo "Mount failed with exit code $status" >&2
     klist 2>&1 || true
+fi
+if [ "$provision_status" -ne 0 ]; then
+    echo "Desktop shortcut repair incomplete (exit $provision_status)." >&2
 fi
 if [ "$status" -eq 0 ] && [ "$quiet" -eq 1 ]; then exit 0; fi
 if [ "$quiet" -eq 0 ] && [ -t 0 ]; then read -r -p "Press Enter to close..." _ || true; fi
@@ -4324,7 +4371,7 @@ if ! grep -Eiq '^[[:space:]]*SI:localuser:root[[:space:]]*$' <<<"$acl"; then
     added=1
 fi
 # Keep the lock and temporary authorization until the foreground KIT process exits.
-sudo -n /usr/local/sbin/dr-launch-kit
+sudo -n /usr/local/sbin/dr-launch-kit --cache "${KRB5CCNAME:-}"
 rc=$?
 cleanup
 [ "$rc" -eq 0 ] || fail "KIT launch failed (exit $rc). Contact your workstation administrator."
@@ -4358,7 +4405,7 @@ DR_AUTO
 }
 
 repair_desktop_workflow() {
-    local backup path confirm
+    local mode="${1:-desktop}" backup path confirm
     state_is_postjoin_complete || { print_error 'Repair requires completed provisioning state'; return 1; }
     load_config || return 1
     if pgrep -ix 'KIT|ORBIT' >/dev/null; then
@@ -4366,11 +4413,18 @@ repair_desktop_workflow() {
     fi
     read -r -p 'Confirm no recovery, imaging or firmware work is active; type IDLE: ' confirm
     [ "$confirm" = IDLE ] || return 1
-    backup="$(new_backup_dir desktop)" || return 1
+    backup="$(new_backup_dir "$mode")" || return 1
+    if [ "$mode" = kit ]; then
+        [[ "${OFFICE_CODE:-}" =~ ^[A-Za-z0-9]+$ ]] || return 1
+        TOOLS_SERVER="dr-${OFFICE_CODE,,}-tools"
+        [ "${OFFICE_CODE^^}" != PL ] || TOOLS_SERVER=dr-pl1-tools
+        [ ! -e /usr/local/bin/mount-kit-tools ] || cp -a --parents /usr/local/bin/mount-kit-tools "$backup/" || return 1
+    fi
     for path in /usr/local/bin/dr-user-desktop-provision /usr/local/bin/launch-kit /usr/local/bin/mount-kit-tools-desktop-runner /usr/local/bin/mount-kit-tools-autostart /usr/local/sbin/dr-launch-kit /usr/local/sbin/dr-post-mount-provision /usr/local/sbin/dr-workstation /etc/sudoers.d; do
         [ ! -e "$path" ] || cp -a --parents "$path" "$backup/" || return 1
     done
     print_info "Desktop repair backup: $backup"
+    if [ "$mode" = kit ]; then install_fixed_kit_mount_helper || return 1; fi
     install_post_mount_provision_helper || return 1
     install_repaired_desktop_wrappers || return 1
     install_dr_workstation_manager || return 1
@@ -4379,7 +4433,7 @@ repair_desktop_workflow() {
     done
     visudo -c || return 1
     print_info 'Desktop repair complete. Run dr-user-desktop-provision from the engineer session.'
-    print_info 'Existing KIT launch grants retained; worldwide root access not expanded.'
+    print_info 'Existing individual KIT launch grants retained.'
 }
 
 repair_workstation_helpers() {
@@ -4472,6 +4526,30 @@ main() {
         --repair-mount) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers mount; return ;;
         --repair-permissions) [ "$#" -eq 1 ] || exit 2; repair_workstation_helpers permissions; return ;;
         --repair-desktop) [ "$#" -eq 1 ] || exit 2; repair_desktop_workflow; return ;;
+        --repair-kit)
+            case "${2:-}" in
+                "") [ "$#" -eq 1 ] || exit 2; repair_desktop_workflow kit ;;
+                --enable-worldwide)
+                    [ "$#" -eq 2 ] || exit 2
+                    repair_desktop_workflow kit || return 1
+                    read -r -p 'Confirm site KIT distribution and dependencies are trusted and protected from unauthorized writes; type ENABLE: ' confirm_ww
+                    [ "$confirm_ww" = ENABLE ] || return 1
+                    getent -s sss group 'ww cr users' >/dev/null || return 1
+                    install -d -o root -g root -m 700 "$STATE_DIR" || return 1
+                    touch "$STATE_DIR/WW_KIT_AUTHORIZED" || return 1
+                    if ! install_dr_workstation_manager; then
+                        rm -f "$STATE_DIR/WW_KIT_AUTHORIZED"
+                        install_dr_workstation_manager || true
+                        return 1
+                    fi
+                    ;;
+                *) return 2 ;;
+            esac
+            return ;;
+        --disable-worldwide-kit)
+            [ "$#" -eq 1 ] || exit 2
+            rm -f "$STATE_DIR/WW_KIT_AUTHORIZED" || return 1
+            install_dr_workstation_manager; return ;;
         --upgrade)
             case "${2:-}" in
                 --dry-run) [ "$#" -eq 2 ] || exit 2; upgrade_workstation dry-run ;;
